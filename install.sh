@@ -7,10 +7,35 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 USER_NAME="$(id -un)"
 GROUP_NAME="$(id -gn)"
 CONF=/etc/pi-dash/config.toml
+BIN="$DIR/pi-dash"
 
 [ "$USER_NAME" != root ] || { echo "Run this as your normal user; it uses sudo where it needs to."; exit 1; }
-python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "pi-dash needs Python 3.11 or newer."; exit 1; }
 command -v systemctl >/dev/null || { echo "pi-dash needs systemd."; exit 1; }
+
+if command -v go >/dev/null && [ -f "$DIR/go.mod" ]; then
+  echo "Building pi-dash..."
+  (cd "$DIR" && go build -ldflags="-s -w" -o "$BIN" ./cmd/pi-dash)
+elif [ ! -x "$BIN" ]; then
+  echo "pi-dash binary not found at $BIN and Go is not installed."
+  echo "Install Go (https://go.dev/dl/) or copy a prebuilt linux/arm64 binary to $BIN."
+  exit 1
+fi
+
+set_toml_str() {
+  local section="$1" key="$2" val="$3"
+  local esc
+  esc="$(printf '%s' "$val" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+  awk -v sec="[$section]" -v k="$key" -v v="$esc" '
+    BEGIN { in_sec = 0; done = 0 }
+    /^\[/ { in_sec = ($0 == sec) }
+    in_sec && !done && $0 ~ "^" k " = " {
+      print k " = \"" v "\""
+      done = 1
+      next
+    }
+    { print }
+  ' "$CONF" > "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+}
 
 # Settings: created once from the example, then left alone.
 if ! sudo test -f "$CONF"; then
@@ -21,24 +46,23 @@ if ! sudo test -f "$CONF"; then
     printf 'Discord webhook URL (hidden; Enter to skip): '; read -rs WEBHOOK; echo
     printf 'Your Discord user ID for pings (Enter to skip): '; read -r PING
     printf 'Heartbeat URL, e.g. from healthchecks.io, to hear when the Pi goes offline (Enter to skip): '; read -r HEARTBEAT
-    WEBHOOK="$WEBHOOK" PING="$PING" HEARTBEAT="$HEARTBEAT" CONF="$CONF" python3 - <<'PY'
-import json, os, re
-path = os.environ["CONF"]
-text = open(path).read()
-for key, env in (("webhook_url", "WEBHOOK"), ("ping_user_id", "PING"), ("url", "HEARTBEAT")):
-    if os.environ[env].strip():
-        text = re.sub(rf'^{key} = ""', f"{key} = {json.dumps(os.environ[env].strip())}", text, count=1, flags=re.M)
-open(path, "w").write(text)
-PY
+    [ -n "${WEBHOOK// /}" ] && set_toml_str discord webhook_url "$WEBHOOK"
+    [ -n "${PING// /}" ] && set_toml_str discord ping_user_id "$PING"
+    [ -n "${HEARTBEAT// /}" ] && set_toml_str heartbeat url "$HEARTBEAT"
     printf 'Set a dashboard password? Recommended unless only you can reach this machine [y/N] '; read -r ANSWER
-    case "$ANSWER" in [yY]*) (cd "$DIR" && PIDASH_CONFIG="$CONF" PIDASH_INSTALLING=1 python3 -m pidash.passwd) ;; esac
+    case "$ANSWER" in [yY]*) PIDASH_CONFIG="$CONF" PIDASH_INSTALLING=1 "$BIN" passwd ;; esac
   fi
 fi
 
-# The assistant (optional): Claude in a chat panel. Its one dependency lives in .venv, away from the system Python.
-PYTHON=/usr/bin/python3
-assistant_on() { sudo python3 -c "import tomllib; print(tomllib.load(open('$CONF', 'rb')).get('assistant', {}).get('enabled', False))"; }
-if [ "$(assistant_on)" != True ] && [ -t 0 ]; then
+# The assistant (optional): Claude in a chat panel. Built directly into the pi-dash binary.
+assistant_on() {
+  awk '
+    /^\[assistant\]/ { in_a = 1; next }
+    /^\[/ { in_a = 0 }
+    in_a && /^enabled[[:space:]]*=[[:space:]]*true/ { print "true"; exit }
+  ' "$CONF" 2>/dev/null || true
+}
+if [ "$(assistant_on)" != "true" ] && [ -t 0 ]; then
   printf 'Turn on the assistant? Claude looks into problems for you and asks before changing anything [y/N] '
   read -r ANSWER || ANSWER=n
   case "$ANSWER" in [yY]*)
@@ -51,35 +75,22 @@ if [ "$(assistant_on)" != True ] && [ -t 0 ]; then
     if [ -z "$BASE_URL" ]; then
       printf 'Anthropic API key (hidden; Enter to add it to %s later): ' "$CONF"; read -rs KEY || KEY=""; echo
     fi
-    KEY="$KEY" BASE_URL="$BASE_URL" CONF="$CONF" EXAMPLE="$DIR/config.example.toml" sudo -E python3 - <<'PY'
-import json, os, re
-path, key, base_url = os.environ["CONF"], os.environ["KEY"].strip(), os.environ["BASE_URL"]
-text = open(path).read()
-if "[assistant]" not in text:  # a config from before the assistant existed
-    example = open(os.environ["EXAMPLE"]).read()
-    text = text.rstrip() + "\n\n" + example[example.index("[assistant]"):]
-head, section = text.split("[assistant]", 1)
-section = re.sub(r"^enabled = \w+", "enabled = true", section, count=1, flags=re.M)
-if key:
-    section = re.sub(r'^api_key = ".*?"', f"api_key = {json.dumps(key)}", section, count=1, flags=re.M)
-if base_url:
-    if re.search(r"^base_url = ", section, flags=re.M):
-        section = re.sub(r'^base_url = ".*?"', f"base_url = {json.dumps(base_url)}", section, count=1, flags=re.M)
-    else:
-        section = re.sub(r"^(api_key = .*)$", rf"\1\nbase_url = {json.dumps(base_url)}", section, count=1, flags=re.M)
-open(path, "w").write(head + "[assistant]" + section)
-PY
+    if ! grep -q '^\[assistant\]' "$CONF"; then
+      printf '\n' >> "$CONF"
+      awk '/^\[assistant\]/{p=1} p' "$DIR/config.example.toml" >> "$CONF"
+    fi
+    awk '
+      /^\[assistant\]/ { in_a = 1 }
+      /^\[/ && !/^\[assistant\]/ { in_a = 0 }
+      in_a && /^enabled = / { print "enabled = true"; next }
+      { print }
+    ' "$CONF" > "$CONF.tmp" && mv "$CONF.tmp" "$CONF"
+    [ -n "${KEY// /}" ] && set_toml_str assistant api_key "$KEY"
+    [ -n "$BASE_URL" ] && set_toml_str assistant base_url "$BASE_URL"
     ;;
   esac
 fi
-if [ "$(assistant_on)" = True ]; then
-  if [ ! -x "$DIR/.venv/bin/python3" ]; then
-    python3 -m venv --system-site-packages "$DIR/.venv" 2>/dev/null || {
-      rm -rf "$DIR/.venv"; sudo apt-get install -y python3-venv >/dev/null
-      python3 -m venv --system-site-packages "$DIR/.venv"; }
-  fi
-  "$DIR/.venv/bin/pip" install --quiet --disable-pip-version-check "anthropic>=1.17,<2"
-  PYTHON="$DIR/.venv/bin/python3"
+if [ "$(assistant_on)" = "true" ]; then
   sudo -n true 2>/dev/null || echo "Note: commands you approve that use sudo need passwordless sudo for $USER_NAME."
 fi
 
@@ -91,7 +102,7 @@ done
 
 fill() {
   sed -e "s|@USER@|$USER_NAME|g" -e "s|@GROUP@|$GROUP_NAME|g" -e "s|@UID@|$(id -u)|g" -e "s|@DIR@|$DIR|g" \
-      -e "s|@GROUPS@|${GROUPS_FOUND# }|g" -e "s|@PYTHON@|$PYTHON|g" "$1"
+      -e "s|@GROUPS@|${GROUPS_FOUND# }|g" -e "s|@BIN@|$BIN|g" "$1"
 }
 
 fill "$DIR/deploy/pi-dash.service" | sudo tee /etc/systemd/system/pi-dash.service >/dev/null
@@ -114,5 +125,6 @@ sudo systemctl enable pi-dash >/dev/null 2>&1
 sudo systemctl restart pi-dash
 sleep 2
 systemctl is-active --quiet pi-dash || { echo "pi-dash didn't start; see: journalctl -u pi-dash -n 50"; exit 1; }
-echo "pi-dash is running: http://$(hostname):$(sudo python3 -c "import tomllib; print(tomllib.load(open('$CONF', 'rb')).get('server', {}).get('port', 9000))")"
+PORT="$(awk '/^\[server\]/{s=1;next} /^\[/{s=0} s && /^port[[:space:]]*=/{gsub(/[^0-9]/,"",$0); print; exit}' "$CONF")"
+echo "pi-dash is running: http://$(hostname):${PORT:-9000}"
 [ -f "$HOME/services/services.json" ] || echo "Next: list your services in ~/services/services.json (see examples/services.example.json)."

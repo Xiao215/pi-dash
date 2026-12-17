@@ -6,19 +6,18 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: ${{ matrix.python }}
+          go-version-file: go.mod
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Unit tests
-        run: python -m unittest discover -s tests -v
+      - name: Go tests
+        run: go test -race -v ./...
+      - name: Cross-compile for Raspberry Pi (linux/arm64)
+        run: GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/pi-dash ./cmd/pi-dash
       - name: Page script parses
         run: node --check static/app.js
       - name: Shell scripts parse
