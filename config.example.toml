@@ -10,7 +10,7 @@ port = 9000
 # <hostname>.local, *.ts.net (Tailscale) and plain IP addresses always work.
 allowed_hosts = []
 # Optional password for the dashboard, stored as a scrypt hash. Set or change it with
-#   python3 -m pidash.passwd        (remove it with --remove)
+#   ./pi-dash passwd        (remove it with --remove)
 # Requests from the server itself (curl on localhost) don't need it.
 password_hash = ""
 
@@ -56,8 +56,7 @@ memory_free_percent = 10
 # A chat panel on the dashboard (the Ask button, or press /) where Claude looks into problems for you. It reads
 # logs, files and status on its own; anything that changes the Pi is shown to you as the exact command and runs
 # only when you press Run. It needs an Anthropic API key (console.anthropic.com), or a server that speaks Anthropic's
-# API such as cli-bridge (Claude Code on your Pro/Max plan), and the anthropic package: run ./install.sh again and
-# answer yes to the assistant. Only reachable over Tailscale.
+# API such as cli-bridge (Claude Code on your Pro/Max plan). Only reachable over Tailscale.
 enabled = false
 api_key = ""             # or set ANTHROPIC_API_KEY for the service; not needed with base_url
 base_url = ""            # e.g. "http://127.0.0.1:8787" for cli-bridge; empty: Anthropic's API
